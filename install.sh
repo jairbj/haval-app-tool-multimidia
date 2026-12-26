@@ -112,6 +112,25 @@ get_latest_release() {
     printf '%s\n' "$release_url"
 }
 
+file_matches_sha256() {
+    file_path="$1"
+    expected="$2"
+
+    if [ "$SKIP_CHECKSUM" = "true" ] || [ -z "$expected" ]; then
+        return 1
+    fi
+    if [ ! -f "$file_path" ] || [ ! -s "$file_path" ]; then
+        return 1
+    fi
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        return 1
+    fi
+
+    hash_out="$(sha256sum "$file_path" 2>/dev/null)" || return 1
+    set -- $hash_out
+    [ "$1" = "$expected" ]
+}
+
 verify_sha256() {
     file_path="$1"
     expected="$2"
@@ -141,6 +160,11 @@ download() {
     label="$3"
     expected_sha256="${4:-}"
     tmp_dest="${dest}.tmp"
+
+    if file_matches_sha256 "$dest" "$expected_sha256"; then
+        log "INFO" "Reutilizando $label ja existente (SHA-256 valido)"
+        return 0
+    fi
 
     [ -n "$url" ] || die "URL vazia para $label"
     rm -f "$tmp_dest"
@@ -230,6 +254,7 @@ check_haval_uid() {
 }
 
 wait_for_fridaserver() {
+    sleep 2
     attempt=0
     while [ "$attempt" -lt 10 ]; do
         if is_running "fridaserver"; then
@@ -239,7 +264,88 @@ wait_for_fridaserver() {
         attempt=$((attempt + 1))
         sleep 1
     done
-    die "fridaserver nao iniciou apos 10 segundos"
+    die "fridaserver nao iniciou apos 12 segundos"
+}
+
+get_system_server_pid() {
+    found_pid=""
+    if command -v ps >/dev/null 2>&1 && command -v awk >/dev/null 2>&1; then
+        found_pid="$(ps -A 2>/dev/null | awk '$NF == "system_server" && $2 ~ /^[0-9]+$/ {print $2; exit}')"
+    fi
+    if [ -z "$found_pid" ] && command -v pidof >/dev/null 2>&1; then
+        system_pids="$(pidof system_server 2>/dev/null || true)"
+        if [ -n "$system_pids" ]; then
+            set -- $system_pids
+            found_pid="$1"
+        fi
+    fi
+    printf '%s\n' "$found_pid"
+}
+
+log_inject_diagnostics() {
+    diag_pid="${1:-}"
+    log "WARN" "--- Diagnostico de injecao ---"
+    log "WARN" "id: $(id 2>/dev/null || echo 'indisponivel')"
+    log "WARN" "getenforce: $(getenforce 2>/dev/null || echo 'indisponivel')"
+    log "WARN" "pidof system_server: $(pidof system_server 2>/dev/null || echo 'nenhum')"
+    if command -v ps >/dev/null 2>&1; then
+        ps_line="$(ps -A 2>/dev/null | grep '[s]ystem_server' || true)"
+        log "WARN" "ps system_server: ${ps_line:-nenhum}"
+    fi
+    if [ -n "$diag_pid" ]; then
+        proc_info="$(ls -ld "/proc/$diag_pid" 2>/dev/null || echo 'ausente')"
+        log "WARN" "/proc/$diag_pid: $proc_info"
+    fi
+    log "WARN" "--- Fim do diagnostico ---"
+}
+
+try_inject() {
+    : > "$INJECT_LOG"
+    ./fridainject "$@" -s system_server.js > "$INJECT_LOG" 2>&1 </dev/null &
+    INJECT_PID="$!"
+    log "INFO" "Injecao iniciada (./fridainject $* -s system_server.js, injector PID $INJECT_PID)"
+
+    sleep "$INJECT_WAIT_SECONDS"
+    if ! kill -0 "$INJECT_PID" 2>/dev/null; then
+        log "ERR" "fridainject encerrou prematuramente. Saida:"
+        cat "$INJECT_LOG" 2>/dev/null || true
+        INJECT_PID=""
+        return 1
+    fi
+    return 0
+}
+
+start_injection() {
+    [ -x "./fridainject" ] || die "fridainject nao executavel"
+    [ -f "./system_server.js" ] || die "system_server.js nao encontrado"
+
+    SYSTEM_PID="$(get_system_server_pid)"
+    [ -n "$SYSTEM_PID" ] || die "system_server nao encontrado"
+
+    log "INFO" "Tentativa 1/3: injetando no system_server (PID $SYSTEM_PID)..."
+    if try_inject -p "$SYSTEM_PID"; then
+        return 0
+    fi
+
+    log "WARN" "Tentativa 1/3 falhou; aguardando 2s e tentando novamente com PID atualizado..."
+    sleep 2
+    SYSTEM_PID="$(get_system_server_pid)"
+    if [ -n "$SYSTEM_PID" ]; then
+        log "INFO" "Tentativa 2/3: injetando no system_server (PID $SYSTEM_PID)..."
+        if try_inject -p "$SYSTEM_PID"; then
+            return 0
+        fi
+    else
+        log "WARN" "Tentativa 2/3: system_server nao encontrado via ps/pidof"
+    fi
+
+    log "WARN" "Tentativa 2/3 falhou; tentando fallback por nome (-n system_server)..."
+    if try_inject -n system_server; then
+        return 0
+    fi
+
+    log_inject_diagnostics "$SYSTEM_PID"
+    die "Falha ao manter fridainject ativo no system_server"
 }
 
 main() {
@@ -249,10 +355,11 @@ main() {
     cd "$WORK_DIR" || die "Falha ao acessar $WORK_DIR"
     IN_WORK_DIR=true
 
-    # Interrompe instancias anteriores antes de remover binarios antigos (evita "Text file busy")
+    # Interrompe instancias anteriores antes de atualizar arquivos (evita "Text file busy")
+    # Mantem fridaserver/fridainject/system_server.js para reutilizacao se o SHA-256 bater
     stop_process "fridainject"
     stop_process "fridaserver"
-    rm -f fridaserver fridainject system_server.js shizuku.apk haval.apk *.tmp "$INJECT_LOG"
+    rm -f shizuku.apk haval.apk *.tmp "$INJECT_LOG"
 
     # Fase 1: Downloads
     log "INFO" "Fase 1: Downloads"
@@ -294,25 +401,7 @@ main() {
     setsid ./fridaserver >/dev/null 2>&1 </dev/null &
     wait_for_fridaserver
 
-    [ -x "./fridainject" ] || die "fridainject nao executavel"
-    [ -f "./system_server.js" ] || die "system_server.js nao encontrado"
-
-    system_pids="$(pidof system_server 2>/dev/null)" || die "system_server nao encontrado"
-    set -- $system_pids
-    SYSTEM_PID="$1"
-    [ -n "$SYSTEM_PID" ] || die "system_server nao encontrado"
-
-    : > "$INJECT_LOG"
-    setsid ./fridainject -D local -p "$SYSTEM_PID" -s system_server.js > "$INJECT_LOG" 2>&1 </dev/null &
-    INJECT_PID="$!"
-    log "INFO" "Injecao iniciada no system_server (PID $SYSTEM_PID, injector PID $INJECT_PID)"
-
-    sleep "$INJECT_WAIT_SECONDS"
-    if ! kill -0 "$INJECT_PID" 2>/dev/null; then
-        log "ERR" "fridainject encerrou prematuramente. Saida:"
-        cat "$INJECT_LOG" 2>/dev/null || true
-        die "Falha ao manter fridainject ativo no system_server"
-    fi
+    start_injection
 
     # Fase 4: Instalacao dos aplicativos
     log "INFO" "Fase 4: Aplicativos"
