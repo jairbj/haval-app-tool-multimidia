@@ -12,6 +12,33 @@ This project is for educational and study purposes only, with no commercial inte
 **Isenção de Responsabilidade (Português):**  
 Este projeto é apenas para fins educacionais e de estudo, sem intenção comercial. Envolve engenharia reversa para aprendizado; os usuários assumem todos os riscos. Sem garantia ou responsabilidade. Não distribui materiais originais protegidos por direitos autorais. O uso pode violar os termos do fabricante—prossiga por sua conta e risco.
 
+## Instalação e Remoção via Telnet (Haval H6)
+
+Execute os comandos abaixo no console telnet **root** da central multimídia (branch `fix/install-script`).
+
+### Instalação
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jairbj/haval-app-tool-multimidia/fix/install-script/install.sh -o /data/local/tmp/install.sh && chmod +x /data/local/tmp/install.sh && /data/local/tmp/install.sh
+```
+
+### Remoção
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jairbj/haval-app-tool-multimidia/fix/install-script/uninstall.sh -o /data/local/tmp/uninstall.sh && chmod +x /data/local/tmp/uninstall.sh && /data/local/tmp/uninstall.sh
+```
+
+Variações úteis após baixar `/data/local/tmp/uninstall.sh`:
+
+- Reiniciar a central automaticamente ao final:
+  ```sh
+  REBOOT_AFTER=true /data/local/tmp/uninstall.sh
+  ```
+- Remover apenas o Haval App (mantendo Shizuku e binários Frida em `/data/local/tmp`):
+  ```sh
+  REMOVE_SHIZUKU=false CLEAN_WORK_DIR=false /data/local/tmp/uninstall.sh
+  ```
+
 ## Headunit Dev Toolkit
 
 O projeto inclui um toolkit em `tools/headunit-dev/` para acelerar deploy, hot deploy do frontend, logs e diagnóstico da central.
